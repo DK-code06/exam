@@ -1,6 +1,11 @@
 import { sql } from "drizzle-orm";
 import { NextResponse } from "next/server";
-import { getDb } from "@/db";
+import {
+  describeDbError,
+  ensureSchema,
+  getDb,
+  isMissingRelationError,
+} from "@/db";
 import type { AttemptStatus } from "@/db/schema";
 import { isAdminAuthenticated } from "@/lib/auth";
 import type {
@@ -37,6 +42,31 @@ function toIso(value: string | Date | null): string | null {
   return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toISOString();
 }
 
+async function queryCandidates(db: ReturnType<typeof getDb>) {
+  return db.execute<JoinedAttemptRow>(sql`
+    SELECT
+      c.register_number,
+      c.name,
+      a.id AS attempt_id,
+      a.pin_used,
+      a.status,
+      a.score,
+      a.total_marks,
+      a.started_at,
+      a.finished_at,
+      a.last_heartbeat,
+      a.attempt_number,
+      (a.status = 'in_progress' AND a.last_heartbeat > NOW() - INTERVAL '30 seconds') AS currently_working,
+      GREATEST(
+        0,
+        EXTRACT(EPOCH FROM (COALESCE(a.finished_at, NOW()) - a.started_at))::int
+      ) AS elapsed_seconds
+    FROM candidates c
+    LEFT JOIN attempts a ON a.register_number = c.register_number
+    ORDER BY a.started_at DESC NULLS LAST, a.id DESC NULLS LAST
+  `);
+}
+
 export async function GET() {
   if (!isAdminAuthenticated()) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -55,28 +85,17 @@ export async function GET() {
   try {
     const db = getDb();
 
-    const result = await db.execute<JoinedAttemptRow>(sql`
-      SELECT
-        c.register_number,
-        c.name,
-        a.id AS attempt_id,
-        a.pin_used,
-        a.status,
-        a.score,
-        a.total_marks,
-        a.started_at,
-        a.finished_at,
-        a.last_heartbeat,
-        a.attempt_number,
-        (a.status = 'in_progress' AND a.last_heartbeat > NOW() - INTERVAL '30 seconds') AS currently_working,
-        GREATEST(
-          0,
-          EXTRACT(EPOCH FROM (COALESCE(a.finished_at, NOW()) - a.started_at))::int
-        ) AS elapsed_seconds
-      FROM candidates c
-      LEFT JOIN attempts a ON a.register_number = c.register_number
-      ORDER BY a.started_at DESC NULLS LAST, a.id DESC NULLS LAST
-    `);
+    let result;
+    try {
+      result = await queryCandidates(db);
+    } catch (err) {
+      if (isMissingRelationError(err)) {
+        await ensureSchema(db);
+        result = await queryCandidates(db);
+      } else {
+        throw err;
+      }
+    }
 
     const grouped = new Map<string, CandidateRow>();
     let totalAttempts = 0;
@@ -106,7 +125,9 @@ export async function GET() {
         totalAttempts += 1;
         const attempt: AttemptSummary = {
           id: Number(row.attempt_id),
-          attemptNumber: Number(row.attempt_number ?? candidate.attempts.length + 1),
+          attemptNumber: Number(
+            row.attempt_number ?? candidate.attempts.length + 1
+          ),
           pinUsed: row.pin_used,
           status: row.status,
           currentlyWorking: Boolean(row.currently_working),
@@ -188,7 +209,7 @@ export async function GET() {
   } catch (err) {
     console.error("GET /api/admin/candidates error:", err);
     return NextResponse.json(
-      { error: "Database error while loading candidates." },
+      { error: `Database error: ${describeDbError(err)}` },
       { status: 500 }
     );
   }

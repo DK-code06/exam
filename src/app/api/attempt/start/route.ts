@@ -1,6 +1,11 @@
 import { sql } from "drizzle-orm";
 import { z } from "zod";
-import { getDb } from "@/db";
+import {
+  describeDbError,
+  ensureSchema,
+  getDb,
+  isMissingRelationError,
+} from "@/db";
 import { candidates } from "@/db/schema";
 import { corsOptionsResponse, jsonWithCors } from "@/lib/cors";
 
@@ -15,6 +20,44 @@ const startSchema = z.object({
 
 export function OPTIONS() {
   return corsOptionsResponse();
+}
+
+async function createAttempt(
+  db: ReturnType<typeof getDb>,
+  registerNumber: string,
+  name: string,
+  normalizedPin: string | null
+) {
+  // Create candidate if new, or refresh name if the same register number retries
+  await db
+    .insert(candidates)
+    .values({ registerNumber, name })
+    .onConflictDoUpdate({
+      target: candidates.registerNumber,
+      set: { name },
+    });
+
+  // Atomically compute next attempt_number and insert attempt
+  return db.execute<{ id: number; attempt_number: number }>(sql`
+    INSERT INTO attempts (
+      register_number,
+      pin_used,
+      status,
+      started_at,
+      last_heartbeat,
+      attempt_number
+    )
+    SELECT
+      ${registerNumber},
+      ${normalizedPin},
+      'in_progress',
+      NOW(),
+      NOW(),
+      COALESCE(MAX(attempt_number), 0) + 1
+    FROM attempts
+    WHERE register_number = ${registerNumber}
+    RETURNING id, attempt_number
+  `);
 }
 
 export async function POST(req: Request) {
@@ -39,36 +82,17 @@ export async function POST(req: Request) {
   try {
     const db = getDb();
 
-    // Create candidate if new, or refresh name if the same register number retries
-    await db
-      .insert(candidates)
-      .values({ registerNumber, name })
-      .onConflictDoUpdate({
-        target: candidates.registerNumber,
-        set: { name },
-      });
-
-    // Atomically compute next attempt_number and insert attempt
-    const result = await db.execute<{ id: number; attempt_number: number }>(sql`
-      INSERT INTO attempts (
-        register_number,
-        pin_used,
-        status,
-        started_at,
-        last_heartbeat,
-        attempt_number
-      )
-      SELECT
-        ${registerNumber},
-        ${normalizedPin},
-        'in_progress',
-        NOW(),
-        NOW(),
-        COALESCE(MAX(attempt_number), 0) + 1
-      FROM attempts
-      WHERE register_number = ${registerNumber}
-      RETURNING id, attempt_number
-    `);
+    let result;
+    try {
+      result = await createAttempt(db, registerNumber, name, normalizedPin);
+    } catch (err) {
+      if (isMissingRelationError(err)) {
+        await ensureSchema(db);
+        result = await createAttempt(db, registerNumber, name, normalizedPin);
+      } else {
+        throw err;
+      }
+    }
 
     const row = result.rows[0];
     if (!row) {
@@ -81,6 +105,9 @@ export async function POST(req: Request) {
     });
   } catch (err) {
     console.error("POST /api/attempt/start error:", err);
-    return jsonWithCors({ error: "Database error while starting attempt." }, 500);
+    return jsonWithCors(
+      { error: `Database error: ${describeDbError(err)}` },
+      500
+    );
   }
 }
