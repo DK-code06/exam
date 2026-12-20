@@ -38,7 +38,7 @@ export default function HomePage() {
             </div>
             <h2 className="font-display text-xl font-bold">Candidate Exam</h2>
             <p className="mt-2 text-sm text-slate-400">
-              30 multiple-choice questions, 60-minute timer, full-screen guard,
+              30 multiple-choice questions, 30-minute timer, full-screen guard,
               and instant score breakdown on submission.
             </p>
           </div>
